@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>배관 AR 보기</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,"Malgun Gothic",sans-serif;color:#fff;touch-action:none;-webkit-user-select:none;user-select:none}
+  video,#cv{position:fixed;inset:0;width:100%;height:100%}
+  video{object-fit:cover;background:#1a2230}
+  #top{position:fixed;left:0;right:0;top:0;padding:calc(env(safe-area-inset-top) + 8px) 10px 8px;display:flex;gap:8px;align-items:center;background:linear-gradient(#000a,#0000)}
+  #badge{padding:6px 10px;border-radius:999px;font-size:14px;font-weight:700;background:#c0392b}
+  #badge.y{background:#c9a400;color:#111}#badge.g{background:#1e8e4e}
+  #acc{font-size:12px;opacity:.9;flex:1;line-height:1.3}
+  #bar{position:fixed;left:0;right:0;bottom:0;padding:8px 8px calc(env(safe-area-inset-bottom) + 8px);background:linear-gradient(#0000,#000c);display:flex;flex-direction:column;gap:6px}
+  .row{display:flex;gap:6px}
+  button{flex:1;min-height:46px;border:0;border-radius:12px;background:#ffffff22;color:#fff;font-size:15px;font-weight:600;backdrop-filter:blur(6px);font-family:inherit}
+  button.on{background:#ff8a3d;color:#111}
+  button.small{flex:none;width:52px;font-size:18px}
+  #warn{font-size:11px;opacity:.75;text-align:center}
+  #msg{position:fixed;left:50%;top:22%;transform:translateX(-50%);background:#000c;padding:10px 14px;border-radius:12px;font-size:15px;max-width:86%;text-align:center;display:none;line-height:1.45}
+  #start{position:fixed;inset:0;background:#0d1320;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center}
+  #start h1{margin:0;font-size:24px}
+  #start p{margin:0;opacity:.8;line-height:1.55;font-size:15px}
+  #start button{flex:none;width:260px;background:#ff8a3d;color:#111}
+  #start label{display:block;width:260px}
+  #start input{display:none}
+  #area{font-size:13px;opacity:.85}
+  #pick{position:fixed;left:8px;right:8px;bottom:calc(env(safe-area-inset-bottom) + 130px);max-height:45%;overflow:auto;background:#0d1320ee;border-radius:14px;padding:6px;display:none}
+  #pick div{padding:12px 10px;border-bottom:1px solid #ffffff18;font-size:15px}
+  #pick div small{opacity:.7;margin-left:6px}
+  #map{position:fixed;right:8px;top:calc(env(safe-area-inset-top) + 56px);width:150px;height:150px;border-radius:12px;border:1px solid #ffffff44;background:#0d1320cc}
+  #map.big{left:8px;right:8px;width:auto;height:55%}
+  #adj{display:none}
+</style>
+</head>
+<body>
+<video id="vid" playsinline muted autoplay></video>
+<canvas id="cv"></canvas>
+<canvas id="map"></canvas>
+<div id="top"><div id="badge">GPS만</div><div id="acc">위치 찾는 중…</div></div>
+<div id="msg"></div>
+<div id="pick"></div>
+<div id="bar">
+  <div class="row">
+    <button id="bAnchor">기준 맞추기</button>
+    <button id="bMap">지도에서 찍기</button>
+    <button id="bAdj">미세 조정</button>
+  </div>
+  <div class="row" id="adj">
+    <button class="small" data-a="yaw-">↺</button><button class="small" data-a="yaw+">↻</button>
+    <button class="small" data-a="fwd+">앞</button><button class="small" data-a="fwd-">뒤</button>
+    <button class="small" data-a="lft">좌</button><button class="small" data-a="rgt">우</button>
+    <button data-a="reset">처음으로</button>
+  </div>
+  <div id="warn">참고용 화면입니다. 굴착 위치는 반드시 도면·탐사로 확인하세요.</div>
+</div>
+<div id="start">
+  <h1>배관 AR 보기</h1>
+  <p>카메라 화면 위에 땅속 열배관을 겹쳐 보여 줘요.<br>먼저 구역 자료 파일(구역_○○.json)을 고르세요.</p>
+  <label><button id="bFile" type="button">구역 자료 고르기</button><input id="file" type="file" accept=".json,application/json"></label>
+  <div id="area"></div>
+  <button id="bGo" type="button" style="display:none">시작 (카메라·위치·방향 허용)</button>
+  <p style="font-size:12px;opacity:.6">자료는 이 휴대폰 안에서만 쓰고 어디로도 보내지 않아요.</p>
+</div>
+<script>
+{
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d'), mp = $('map'), mctx = mp.getContext('2d');
+const D2R = Math.PI/180;
+let A = null;                       // 구역 자료
+let W = 0, H = 0, DPR = 1;
+const st = {
+  gps: null, acc: 999,              // 지역 좌표 [x,y], 정확도 m
+  alpha: 0, beta: 90, gamma: 0, iosOff: null, haveOri: false,
+  yawOff: 0,                        // 맞추기로 더한 방향(도, 반시계 +)
+  posOff: [0, 0],                   // 맞추기로 더한 위치(m)
+  frozen: null,                     // 제자리 고정 위치
+  level: 'r',                       // r: GPS만, y: 지도에서 찍음, g: 기준점으로 맞춤
+  eye: 1.4, fov: 63,
+  mode: null,                       // 'anchor' 기준 맞추기 중
+  anchors: 0,
+  sim: false, simYaw: 0, simPitch: 8
+};
+const smooth = {a: null};
+// 가까운 것만 골라 그리기 (전체 자료 1만8천 줄도 가볍게). 20m 넘게 움직이면 다시 고름
+const N = {at: null, pipes: [], bld: [], road: [], fac: []};
+function nearby(C) {
+  if (N.at && Math.hypot(C[0] - N.at[0], C[1] - N.at[1]) < 20) return N;
+  const r = 220, hit = b => b[2] > C[0] - r && b[0] < C[0] + r && b[3] > C[1] - r && b[1] < C[1] + r;
+  N.pipes = A.pipes.filter((_, i) => hit(A.pipesB[i]));
+  N.bld = A.bld.filter((_, i) => hit(A.bldB[i]));
+  N.road = A.road.filter((_, i) => hit(A.roadB[i]));
+  N.fac = A.fac.filter(s => Math.abs(s.p[0] - C[0]) < r && Math.abs(s.p[1] - C[1]) < r);
+  N.at = C.slice(); return N;
+}
+
+// ---------- 시작 화면 ----------
+// 자료 기억(휴대폰 안 IndexedDB, 7MB 넘어도 됨)
+const idb = (mode, fn) => new Promise((ok, no) => {
+  const r = indexedDB.open('ar_area', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('k');
+  r.onsuccess = () => { const t = r.result.transaction('k', mode); const q = fn(t.objectStore('k')); t.oncomplete = () => ok(q && q.result); t.onerror = () => no(t.error); };
+  r.onerror = () => no(r.error);
+});
+idb('readonly', o => o.get('area')).then(j => { if (j && !A) setArea(j, true); }).catch(() => {});
+const qArea = new URLSearchParams(location.search).get('area');
+if (qArea) fetch(qArea).then(r => r.json()).then(j => setArea(j)).catch(() => {});
+$('bFile').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try { const j = JSON.parse(await f.text()); setArea(j); idb('readwrite', o => o.put(j, 'area')).catch(() => {}); }
+  catch (err) { $('area').textContent = '이 파일은 구역 자료가 아니에요.'; }
+};
+function setArea(j, remembered) {
+  if (!j || !j.pipes || !j.aff) return;
+  A = j;
+  const bb = p => { let a = 1e9, b = 1e9, c = -1e9, d = -1e9; for (let i = 0; i < p.length; i += 2) { if (p[i] < a) a = p[i]; if (p[i] > c) c = p[i]; if (p[i+1] < b) b = p[i+1]; if (p[i+1] > d) d = p[i+1]; } return [a, b, c, d]; };
+  A.pipesB = A.pipes.map(p => bb(p.p)); A.bldB = A.bld.map(bb); A.roadB = A.road.map(bb);
+  N.at = null;
+  $('area').textContent = `${remembered ? '지난번 자료: ' : ''}${j.name} · 배관 ${j.pipes.length}줄 · 핸드홀·맨홀 ${j.fac.length}개`;
+  $('bGo').style.display = 'block';
+}
+$('bGo').onclick = start;
+
+async function start() {
+  $('start').style.display = 'none';
+  resize();
+  // 방향 센서 (아이폰은 허용 필요)
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission)
+      await DeviceOrientationEvent.requestPermission();
+  } catch (e) {}
+  const onOri = (e, abs) => {
+    if (e.alpha == null) return;
+    st.haveOri = true;
+    let a = e.alpha;
+    if (e.webkitCompassHeading != null) {      // 아이폰: 나침반으로 북쪽 맞춤
+      const off = (360 - e.webkitCompassHeading) - e.alpha;
+      st.iosOff = st.iosOff == null ? off : st.iosOff + angDiff(off, st.iosOff) * 0.05;
+      a = e.alpha + st.iosOff;
+    } else if (!abs && 'ondeviceorientationabsolute' in window) return;
+    // 흔들림 줄이기
+    smooth.a = smooth.a == null ? a : smooth.a + angDiff(a, smooth.a) * 0.25;
+    st.alpha = smooth.a; st.beta = st.beta + (e.beta - st.beta) * 0.35; st.gamma = st.gamma + (e.gamma - st.gamma) * 0.35;
+  };
+  if ('ondeviceorientationabsolute' in window) addEventListener('deviceorientationabsolute', e => onOri(e, true));
+  addEventListener('deviceorientation', e => onOri(e, false));
+  // 카메라
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: 'environment'}, width: {ideal: 1920}}, audio: false});
+    $('vid').srcObject = s;
+  } catch (e) { st.sim = true; say('카메라를 못 열었어요. 시험 화면으로 보여요.\n마우스로 끌면 둘러보기, W/S 앞뒤 걷기', 4000); }
+  // 위치
+  if (navigator.geolocation) navigator.geolocation.watchPosition(p => {
+    const g = toLocal(p.coords.latitude, p.coords.longitude);
+    // 정확도에 따라 부드럽게
+    st.gps = st.gps ? [st.gps[0] + (g[0] - st.gps[0]) * 0.3, st.gps[1] + (g[1] - st.gps[1]) * 0.3] : g;
+    st.acc = p.coords.accuracy;
+  }, e => { if (!st.gps) say('위치를 못 받았어요. [지도에서 찍기]로 서 있는 곳을 찍어 주세요.', 4000); },
+     {enableHighAccuracy: true, maximumAge: 1000, timeout: 20000});
+  setTimeout(() => { if (!st.haveOri && !st.sim) { st.sim = true; say('방향 센서가 없어요(PC). 시험 화면으로 보여요.\n마우스로 끌면 둘러보기, W/S 앞뒤 걷기', 4000); } simPlace(); }, 2500);
+  if (!st.gps) st.gps = [0, 0];
+  requestAnimationFrame(loop);
+}
+function simPlace() {
+  if (!st.sim) return;
+  if (st.acc > 50) st.acc = 5;                         // PC는 GPS가 없어서 띠를 5m 정도로만
+  if (st.frozen) return;
+  const g = st.gps;
+  {                                                    // PC: 가장 가까운 뚜껑 옆에 세움 (?fac=번호 로 고를 수 있음)
+    const q = new URLSearchParams(location.search).get('fac'), o = g || [0, 0];
+    const f = (q && A.fac.find(s => s.n.includes(q) || s.old.includes(q))) || A.fac.reduce((b, s) => Math.hypot(s.p[0]-o[0], s.p[1]-o[1]) < Math.hypot(b.p[0]-o[0], b.p[1]-o[1]) ? s : b, A.fac[0]);
+    st.frozen = f ? [f.p[0] - 10, f.p[1] - 8] : [0, 0]; st.simYaw = 40; st.simPitch = 12;
+    st.acc = 5;                                        // PC 시험: 넓은 띠는 5m 정도로만
+  }
+}
+function toLocal(lat, lon) {
+  const dl = lon - A.aff.lon0, dp = lat - A.aff.lat0;
+  if (A.aff.q) { const t = [dl, dp, dl*dl, dl*dp, dp*dp], f = c => c.reduce((s, v, i) => s + v*t[i], 0); return [f(A.aff.q[0]), f(A.aff.q[1])]; }
+  const a = A.aff.a;
+  return [a[0]*dl + a[1]*dp, a[2]*dl + a[3]*dp];
+}
+const angDiff = (a, b) => ((a - b + 540) % 360) - 180;
+
+// ---------- 자세 ----------
+function rotMat() {
+  let al, be, ga;
+  if (st.sim) { al = -st.simYaw; be = 90 - st.simPitch; ga = 0; }
+  else { al = st.alpha; be = st.beta; ga = st.gamma; }
+  al += st.yawOff;
+  const cA = Math.cos(al*D2R), sA = Math.sin(al*D2R), cB = Math.cos(be*D2R), sB = Math.sin(be*D2R), cG = Math.cos(ga*D2R), sG = Math.sin(ga*D2R);
+  // R = Rz(a) Rx(b) Ry(g) : 기기 → 땅(동,북,위)
+  return [
+    [cA*cG - sA*sB*sG, -sA*cB, cA*sG + sA*sB*cG],
+    [sA*cG + cA*sB*sG,  cA*cB, sA*sG - cA*sB*cG],
+    [-cB*sG,            sB,    cB*cG]
+  ];
+}
+function camPos() {
+  if (st.frozen) return st.frozen;
+  const g = st.gps || [0, 0];
+  return [g[0] + st.posOff[0], g[1] + st.posOff[1]];
+}
+function scrAngle() { return ((screen.orientation && screen.orientation.angle) || window.orientation || 0) * D2R; }
+function focal() { return (Math.max(W, H) / 2) / Math.tan(st.fov / 2 * D2R); }
+// 땅 위 점 → 화면
+function project(R, C, f, x, y, z = 0) {
+  const vx = x - C[0], vy = y - C[1], vz = z - st.eye;
+  const dx = R[0][0]*vx + R[1][0]*vy + R[2][0]*vz;
+  const dy = R[0][1]*vx + R[1][1]*vy + R[2][1]*vz;
+  const dz = R[0][2]*vx + R[1][2]*vy + R[2][2]*vz;
+  return [dx, dy, dz];
+}
+function toScreen(d, f, th) {
+  const sx = d[0]*Math.cos(th) + d[1]*Math.sin(th), sy = -d[0]*Math.sin(th) + d[1]*Math.cos(th);
+  return [W/2 + f*sx/(-d[2]), H/2 - f*sy/(-d[2])];
+}
+// 화면 점 → 땅 위 점
+function groundAt(X, Y) {
+  const R = rotMat(), C = camPos(), f = focal(), th = scrAngle();
+  const sx = (X - W/2)/f, sy = -(Y - H/2)/f;
+  const dx = sx*Math.cos(th) - sy*Math.sin(th), dy = sx*Math.sin(th) + sy*Math.cos(th), dz = -1;
+  const wx = R[0][0]*dx + R[0][1]*dy + R[0][2]*dz, wy = R[1][0]*dx + R[1][1]*dy + R[1][2]*dz, wz = R[2][0]*dx + R[2][1]*dy + R[2][2]*dz;
+  if (wz >= -0.02) return null;
+  const t = st.eye / -wz;
+  return [C[0] + wx*t, C[1] + wy*t, Math.hypot(wx*t, wy*t)];
+}
+
+// ---------- 그리기 ----------
+function polyline3(R, C, f, th, pts, near = 0.5, step = 2) {
+  // 땅 위 꺾은선을 2m 조각으로 나눠 화면 좌표 조각들로 (가까운 면에서 자름)
+  const out = [];
+  for (let i = 0; i + 3 < pts.length; i += 2) {
+    const ax = pts[i], ay = pts[i+1], bx = pts[i+2], by = pts[i+3];
+    if (Math.max(ax, bx) < C[0] - 160 || Math.min(ax, bx) > C[0] + 160 || Math.max(ay, by) < C[1] - 160 || Math.min(ay, by) > C[1] + 160) continue;
+    const L = Math.hypot(bx - ax, by - ay), n = Math.max(1, Math.ceil(L / step));
+    for (let k = 0; k < n; k++) {
+      const x0 = ax + (bx-ax)*k/n, y0 = ay + (by-ay)*k/n, x1 = ax + (bx-ax)*(k+1)/n, y1 = ay + (by-ay)*(k+1)/n;
+      let p = project(R, C, f, x0, y0), q = project(R, C, f, x1, y1);
+      if (-p[2] < near && -q[2] < near) continue;
+      if (-p[2] < near) { const t = (near + p[2]) / (p[2] - q[2]); p = p.map((v, j) => v + (q[j] - v)*t); }
+      else if (-q[2] < near) { const t = (near + q[2]) / (q[2] - p[2]); q = q.map((v, j) => v + (p[j] - v)*t); }
+      const dist = (-p[2] - q[2]) / 2;
+      if (dist > 150) continue;
+      out.push([toScreen(p, f, th), toScreen(q, f, th), dist]);
+    }
+  }
+  return out;
+}
+
+function loop() {
+  draw(); drawMap(); status();
+  requestAnimationFrame(loop);
+}
+
+function draw() {
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.clearRect(0,0,W,H);
+  if (st.sim && !$('vid').srcObject) {           // 시험 화면 바탕
+    const g = ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#2a3850'); g.addColorStop(1,'#3a3a3a');
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  }
+  if (!A) return;
+  const R = rotMat(), C = camPos(), f = focal(), th = scrAngle(), Nb = nearby(C);
+  const band = st.level === 'r' ? Math.min(12, Math.max(3, st.acc)) : 0;   // GPS만이면 넓은 띠
+
+  // 도로 경계(연석) - 맞추기 길잡이
+  ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.setLineDash([6, 6]);
+  ctx.beginPath();
+  for (const r of Nb.road) for (const [a, b, d] of polyline3(R, C, f, th, r, 0.5, 3)) if (d < 80) { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+  ctx.stroke(); ctx.setLineDash([]);
+  // 건물 외곽(바닥)
+  ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(120,210,255,.6)';
+  ctx.beginPath();
+  for (const r of Nb.bld) for (const [a, b, d] of polyline3(R, C, f, th, r, 0.5, 3)) if (d < 100) { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+  ctx.stroke();
+
+  // 배관
+  const labels = [];
+  ctx.lineCap = 'round';
+  for (const p of Nb.pipes) {
+    const segs = polyline3(R, C, f, th, p.p);
+    const real = Math.max(0.2, p.d / 1000 * 1.3);
+    for (const [a, b, d] of segs) {
+      const w = Math.max(2, Math.min(22, f * real / d * 0.8));
+      if (band && d > 3) {
+        ctx.lineCap = 'butt'; ctx.strokeStyle = 'rgba(255,90,40,.13)'; ctx.lineWidth = Math.min(H * 0.25, f * band * 2 / d * 0.35); ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      }
+      ctx.lineCap = 'butt'; ctx.strokeStyle = 'rgba(255,110,30,.45)'; ctx.lineWidth = w * 1.5; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      ctx.lineCap = 'round'; ctx.strokeStyle = 'rgba(255,220,150,.95)'; ctx.lineWidth = Math.max(1.5, w * 0.55); ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+    }
+    if (segs.length) {
+      const m = segs.reduce((x, s) => s[2] < x[2] ? s : x);
+      if (m[2] < 40) labels.push([m[2], (m[0][0]+m[1][0])/2, (m[0][1]+m[1][1])/2, `${p.d}A${p.dep ? ` · 깊이 약 ${p.dep.toFixed(1)}m` : ''}`]);
+    }
+  }
+  ctx.font = '600 14px -apple-system,"Malgun Gothic",sans-serif';
+  const used = [];
+  for (const [d, x, y, t] of labels.sort((a, b) => a[0] - b[0])) {
+    if (x < 0 || x > W || y < 60 || y > H - 140) continue;
+    if (used.some(([u, v]) => Math.abs(u - x) < 110 && Math.abs(v - y) < 30)) continue;
+    used.push([x, y]);
+    const tw = ctx.measureText(t).width;
+    ctx.fillStyle = 'rgba(20,14,10,.8)'; roundRect(x - tw/2 - 8, y - 34, tw + 16, 24, 8); ctx.fill();
+    ctx.fillStyle = '#ffd9b0'; ctx.fillText(t, x - tw/2, y - 17);
+  }
+  // 핸드홀·맨홀
+  for (const s of Nb.fac) {
+    const d = project(R, C, f, s.p[0], s.p[1]);
+    if (-d[2] < 1 || -d[2] > 60) continue;
+    const [x, y] = toScreen(d, f, th);
+    if (x < -20 || x > W + 20 || y < 0 || y > H) continue;
+    const r = Math.max(5, Math.min(40, f * 0.4 / -d[2]));
+    ctx.strokeStyle = '#7fdcff'; ctx.lineWidth = 3; ctx.beginPath(); ctx.ellipse(x, y, r, r * 0.45, 0, 0, 7); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, y - 46); ctx.stroke();
+    const tw = ctx.measureText(s.n).width;
+    ctx.fillStyle = 'rgba(6,20,32,.85)'; roundRect(x - 4, y - 72, tw + 12, 24, 8); ctx.fill();
+    ctx.fillStyle = '#bfefff'; ctx.fillText(s.n, x + 2, y - 55);
+  }
+  if (st.mode === 'anchor') {
+    ctx.fillStyle = 'rgba(0,0,0,.25)'; ctx.fillRect(0, 0, W, H);
+  }
+}
+function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x+r, y); ctx.arcTo(x+w, y, x+w, y+h, r); ctx.arcTo(x+w, y+h, x, y+h, r); ctx.arcTo(x, y+h, x, y, r); ctx.arcTo(x, y, x+w, y, r); ctx.closePath(); }
+
+// ---------- 작은 지도 ----------
+let mapBig = false;
+function drawMap() {
+  if (!A) return;
+  const w = mp.clientWidth, h = mp.clientHeight;
+  if (mp.width !== w*DPR) { mp.width = w*DPR; mp.height = h*DPR; }
+  mctx.setTransform(DPR,0,0,DPR,0,0); mctx.clearRect(0,0,w,h);
+  const C = camPos(), sc = mapBig ? 3 : 1.4;             // m → px
+  const R = rotMat();
+  const hd = Math.atan2(-R[0][2], -R[1][2]);             // 카메라가 보는 방향(동쪽 기준 아님: atan2(x,y)=북 기준)
+  const tx = (x, y) => [w/2 + (x - C[0])*sc, h/2 - (y - C[1])*sc];
+  const line = (pts, col, lw) => { mctx.strokeStyle = col; mctx.lineWidth = lw; mctx.beginPath(); for (let i = 0; i < pts.length; i += 2) { const [a, b] = tx(pts[i], pts[i+1]); i ? mctx.lineTo(a, b) : mctx.moveTo(a, b); } mctx.stroke(); };
+  const Nm = nearby(C);
+  for (const r of Nm.road) line(r, 'rgba(255,255,255,.25)', 1);
+  for (const r of Nm.bld) line(r, 'rgba(120,210,255,.5)', 1);
+  for (const p of Nm.pipes) line(p.p, '#ff9a4a', Math.max(1.5, p.d/250));
+  mctx.fillStyle = '#7fdcff'; for (const s of Nm.fac) { const [a, b] = tx(s.p[0], s.p[1]); mctx.fillRect(a-2, b-2, 4, 4); }
+  // 나와 보는 방향
+  const ang = Math.atan2(-R[0][2], -R[1][2]);              // 북=0, 시계 +
+  mctx.fillStyle = 'rgba(255,255,255,.25)'; mctx.beginPath(); mctx.moveTo(w/2, h/2);
+  mctx.arc(w/2, h/2, 40, -Math.PI/2 + ang - 0.5, -Math.PI/2 + ang + 0.5); mctx.fill();
+  mctx.fillStyle = '#fff'; mctx.beginPath(); mctx.arc(w/2, h/2, 5, 0, 7); mctx.fill();
+  if (st.level === 'r') { mctx.strokeStyle = 'rgba(255,80,60,.7)'; mctx.beginPath(); mctx.arc(w/2, h/2, Math.min(st.acc, 60)*sc, 0, 7); mctx.stroke(); }
+  if (mapBig) { mctx.fillStyle = '#fff'; mctx.font = '13px sans-serif'; mctx.fillText('서 있는 곳을 누르세요 (건물·연석 기준으로)', 10, 20); }
+}
+
+// ---------- 상태 ----------
+function status() {
+  const b = $('badge');
+  b.className = st.level === 'g' ? 'g' : st.level === 'y' ? 'y' : '';
+  b.textContent = st.level === 'g' ? '기준점 맞춤 ±1m' : st.level === 'y' ? '지도 찍음 ±2m' : 'GPS만 ±' + Math.round(st.acc) + 'm';
+  $('acc').textContent = st.level === 'r'
+    ? '선이 넓은 띠로 보여요. 띠 안 어딘가에 관이 있어요. [기준 맞추기]로 좁히세요.'
+    : (st.frozen ? '제자리 고정 중 · 자리를 옮기면 다시 맞추세요' : 'GPS 따라 움직임');
+}
+let msgT = 0;
+function say(t, ms = 2500) { const m = $('msg'); m.textContent = t; m.style.display = 'block'; clearTimeout(msgT); msgT = setTimeout(() => m.style.display = 'none', ms); }
+
+// ---------- 기준 맞추기 ----------
+$('bAnchor').onclick = () => {
+  if (st.mode === 'anchor') { st.mode = null; $('bAnchor').classList.remove('on'); $('pick').style.display = 'none'; return; }
+  st.mode = 'anchor'; $('bAnchor').classList.add('on');
+  say(st.anchors ? '두 번째 기준을 누르면 방향까지 맞춰져요.\n화면에서 뚜껑이나 건물 모서리를 누르세요.' : '화면에서 핸드홀 뚜껑이나 건물 모서리를\n손가락으로 누르세요.', 3500);
+};
+let lastTapGround = null;
+cv.addEventListener('pointerup', e => {
+  if (st.mode !== 'anchor') return;
+  const g = groundAt(e.clientX, e.clientY);
+  if (!g) { say('땅이 보이는 곳을 눌러 주세요.'); return; }
+  lastTapGround = g;
+  // 후보: 가까운 뚜껑, 가까운 건물 모서리
+  const cands = [];
+  for (const s of nearby(camPos()).fac) cands.push({k: 'fac', n: s.n, t: s.t, p: s.p, d: Math.hypot(s.p[0]-g[0], s.p[1]-g[1])});
+  let best = null;
+  for (const r of nearby(camPos()).bld) for (let i = 0; i < r.length; i += 2) { const d = Math.hypot(r[i]-g[0], r[i+1]-g[1]); if (!best || d < best.d) best = {k: 'bld', n: '건물 모서리', t: '누른 곳에서 가장 가까운 건물 모서리', p: [r[i], r[i+1]], d}; }
+  const list = cands.sort((a, b) => a.d - b.d).slice(0, 5);
+  if (best && best.d < 25) list.splice(0, 0, best);
+  const pk = $('pick');
+  pk.innerHTML = list.map((c, i) => `<div data-i="${i}">${esc(c.n)}<small>${esc(c.t)} · 지금 계산으로 ${c.d.toFixed(0)}m 떨어짐</small></div>`).join('') + '<div data-i="x">취소</div>';
+  pk.style.display = 'block';
+  pk.onclick = ev => {
+    const i = ev.target.closest('div')?.dataset.i; if (i == null) return;
+    pk.style.display = 'none';
+    if (i === 'x') return;
+    applyAnchor(list[+i], g);
+  };
+});
+function applyAnchor(c, g) {
+  const C = camPos();
+  if (st.anchors >= 1 && st.firstAnchor) {
+    // 두 번째: 두 기준점으로 위치·방향을 한 번에 푼다.
+    // 카메라에서 본 두 점(r1, r2)을 돌리고(φ) 옮겨서 실제 두 점(P1, P2)에 겹친다.
+    const P1 = st.firstAnchor.p, P2 = c.p;
+    const r1 = [P1[0] - C[0], P1[1] - C[1]], r2 = [g[0] - C[0], g[1] - C[1]];
+    if (Math.hypot(P2[0] - P1[0], P2[1] - P1[1]) < 3) { say('두 기준이 너무 가까워요. 3m 넘게 떨어진 것을 고르세요.'); return; }
+    const rot = Math.atan2(P2[1] - P1[1], P2[0] - P1[0]) - Math.atan2(r2[1] - r1[1], r2[0] - r1[0]);
+    st.yawOff += rot / D2R;
+    const rx = r1[0]*Math.cos(rot) - r1[1]*Math.sin(rot), ry = r1[0]*Math.sin(rot) + r1[1]*Math.cos(rot);
+    const nC = [P1[0] - rx, P1[1] - ry];
+    st.frozen = nC;
+    st.anchors = 2; st.level = 'g';
+    say('위치와 방향을 맞췄어요. 제자리에 서서 보세요.');
+  } else {
+    const nC = [C[0] + (c.p[0] - g[0]), C[1] + (c.p[1] - g[1])];
+    st.frozen = nC;
+    st.firstAnchor = {p: c.p, g: [g[0] + (c.p[0] - g[0]), g[1] + (c.p[1] - g[1])]};
+    st.firstAnchor.g = c.p;   // 맞춘 뒤 첫 기준은 제자리
+    st.anchors = 1; st.level = 'g';
+    say('위치를 맞췄어요. 다른 뚜껑·모서리를 하나 더 누르면 방향도 맞춰요.', 3500);
+    return;
+  }
+  st.mode = null; $('bAnchor').classList.remove('on');
+}
+const esc = t => String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ---------- 지도에서 찍기 ----------
+$('bMap').onclick = () => {
+  mapBig = !mapBig; mp.classList.toggle('big', mapBig); $('bMap').classList.toggle('on', mapBig);
+};
+mp.addEventListener('pointerup', e => {
+  if (!mapBig) { $('bMap').click(); return; }
+  const r = mp.getBoundingClientRect(), C = camPos(), sc = 3;
+  const x = C[0] + (e.clientX - r.left - r.width/2) / sc, y = C[1] - (e.clientY - r.top - r.height/2) / sc;
+  st.frozen = [x, y]; if (st.level === 'r') st.level = 'y';
+  st.anchors = 0; st.firstAnchor = null;
+  say('서 있는 곳을 정했어요. 방향은 [기준 맞추기]나 [미세 조정]으로 맞추세요.', 3000);
+  $('bMap').click();
+});
+
+// ---------- 미세 조정 ----------
+$('bAdj').onclick = () => { const a = $('adj'); const on = a.style.display !== 'flex'; a.style.display = on ? 'flex' : 'none'; $('bAdj').classList.toggle('on', on); };
+$('adj').addEventListener('click', e => {
+  const a = e.target.dataset.a; if (!a) return;
+  const R = rotMat(), C = camPos();
+  const fx = -R[0][2], fy = -R[1][2], n = Math.hypot(fx, fy) || 1, ux = fx/n, uy = fy/n;
+  const base = st.frozen || C;
+  const mv = (dx, dy) => { st.frozen = [base[0] + dx, base[1] + dy]; };
+  if (a === 'yaw-') st.yawOff += 1; else if (a === 'yaw+') st.yawOff -= 1;
+  else if (a === 'fwd+') mv(ux*0.5, uy*0.5); else if (a === 'fwd-') mv(-ux*0.5, -uy*0.5);
+  else if (a === 'lft') mv(-uy*0.5, ux*0.5); else if (a === 'rgt') mv(uy*0.5, -ux*0.5);
+  else if (a === 'reset') { st.yawOff = 0; st.posOff = [0, 0]; st.frozen = null; st.level = 'r'; st.anchors = 0; st.firstAnchor = null; say('처음 상태(GPS만)로 돌렸어요.'); }
+});
+
+// ---------- PC 시험 ----------
+let simDrag = null;
+cv.addEventListener('pointerdown', e => { if (st.sim && st.mode !== 'anchor') simDrag = [e.clientX, e.clientY, st.simYaw, st.simPitch]; });
+addEventListener('pointermove', e => {
+  if (!simDrag) return;
+  st.simYaw = simDrag[2] - (e.clientX - simDrag[0]) * 0.15;
+  st.simPitch = Math.max(-10, Math.min(70, simDrag[3] + (e.clientY - simDrag[1]) * 0.15));
+});
+addEventListener('pointerup', () => simDrag = null);
+addEventListener('keydown', e => {
+  if (!st.sim) return;
+  const R = rotMat(), fx = -R[0][2], fy = -R[1][2], n = Math.hypot(fx, fy) || 1;
+  const base = camPos();
+  if (e.key === 'ArrowLeft') st.simYaw -= 3; else if (e.key === 'ArrowRight') st.simYaw += 3;
+  else if (e.key === 'ArrowUp') st.simPitch = Math.max(-10, st.simPitch - 2); else if (e.key === 'ArrowDown') st.simPitch = Math.min(60, st.simPitch + 2);
+  else if (e.key === 'w') st.frozen = [base[0] + fx/n*2, base[1] + fy/n*2];
+  else if (e.key === 's') st.frozen = [base[0] - fx/n*2, base[1] - fy/n*2];
+});
+
+function resize() {
+  DPR = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight;
+  cv.width = W*DPR; cv.height = H*DPR;
+}
+addEventListener('resize', resize);
+window.__ar = {st};
+}
+</script>
+</body>
+</html>
