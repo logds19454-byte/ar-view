@@ -131,18 +131,35 @@ async function start() {
     if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission)
       await DeviceOrientationEvent.requestPermission();
   } catch (e) {}
+  // 붕붕 뜨는 것 막기(12/15): 빠른 움직임은 자이로(지연 없음), 북쪽은 나침반으로 아주 천천히만 고침.
+  // 기준을 맞춘 뒤(st.lockDir)에는 나침반을 아예 안 봄 → 맨홀 뚜껑·차 옆 쇠붙이에 흔들리지 않음.
+  const hasAbsEvt = 'ondeviceorientationabsolute' in window;
   const onOri = (e, abs) => {
     if (e.alpha == null) return;
     st.haveOri = true;
-    let a = e.alpha;
-    if (e.webkitCompassHeading != null) {      // 아이폰: 나침반으로 북쪽 맞춤
+    if (e.webkitCompassHeading != null) {      // 아이폰: alpha 는 자이로, 나침반은 북쪽 보정에만
       const off = (360 - e.webkitCompassHeading) - e.alpha;
-      st.iosOff = st.iosOff == null ? off : st.iosOff + angDiff(off, st.iosOff) * 0.05;
-      a = e.alpha + st.iosOff;
-    } else if (!abs && 'ondeviceorientationabsolute' in window) return;
-    // 흔들림 줄이기
-    smooth.a = smooth.a == null ? a : smooth.a + angDiff(a, smooth.a) * 0.25;
-    st.alpha = smooth.a; st.beta = st.beta + (e.beta - st.beta) * 0.35; st.gamma = st.gamma + (e.gamma - st.gamma) * 0.35;
+      if (st.iosOff == null) st.iosOff = off;
+      else if (!st.lockDir) st.iosOff += angDiff(off, st.iosOff) * 0.02;
+      st.alpha = e.alpha + st.iosOff; st.beta = e.beta; st.gamma = e.gamma;
+      return;
+    }
+    if (abs || !hasAbsEvt) {                    // 나침반 섞인 절대 방향
+      st.absA = e.alpha;
+      if (!st.hasRel) {                         // 자이로 값이 안 오는 폰만 예전 방식(부드럽게)
+        smooth.a = smooth.a == null ? e.alpha : smooth.a + angDiff(e.alpha, smooth.a) * 0.25;
+        st.alpha = smooth.a; st.beta += (e.beta - st.beta) * 0.35; st.gamma += (e.gamma - st.gamma) * 0.35;
+      }
+      return;
+    }
+    // 자이로(상대 방향): 그대로 써서 지연 없음
+    st.hasRel = true;
+    if (st.absA != null) {
+      const off = angDiff(st.absA, e.alpha);
+      if (st.relOff == null) st.relOff = off;
+      else if (!st.lockDir) st.relOff += angDiff(off, st.relOff) * 0.02;
+    }
+    st.alpha = e.alpha + (st.relOff || 0); st.beta = e.beta; st.gamma = e.gamma;
   };
   if ('ondeviceorientationabsolute' in window) addEventListener('deviceorientationabsolute', e => onOri(e, true));
   addEventListener('deviceorientation', e => onOri(e, false));
@@ -155,7 +172,10 @@ async function start() {
   if (navigator.geolocation) navigator.geolocation.watchPosition(p => {
     const g = toLocal(p.coords.latitude, p.coords.longitude);
     // 정확도에 따라 부드럽게
-    st.gps = st.gps ? [st.gps[0] + (g[0] - st.gps[0]) * 0.3, st.gps[1] + (g[1] - st.gps[1]) * 0.3] : g;
+    // GPS 는 제자리에서도 몇 m씩 출렁임 → 정확도의 절반보다 작은 움직임은 무시, 나머지도 천천히
+    if (!st.gps || (st.gps[0] === 0 && st.gps[1] === 0)) st.gps = g;
+    else { const d = Math.hypot(g[0] - st.gps[0], g[1] - st.gps[1]);
+      if (d > Math.max(1.5, p.coords.accuracy * 0.5)) st.gps = [st.gps[0] + (g[0] - st.gps[0]) * 0.15, st.gps[1] + (g[1] - st.gps[1]) * 0.15]; }
     st.acc = p.coords.accuracy;
   }, e => { if (!st.gps) say('위치를 못 받았어요. [지도에서 찍기]로 서 있는 곳을 찍어 주세요.', 4000); },
      {enableHighAccuracy: true, maximumAge: 1000, timeout: 20000});
@@ -404,7 +424,7 @@ function applyAnchor(c, g) {
     const rx = r1[0]*Math.cos(rot) - r1[1]*Math.sin(rot), ry = r1[0]*Math.sin(rot) + r1[1]*Math.cos(rot);
     const nC = [P1[0] - rx, P1[1] - ry];
     st.frozen = nC;
-    st.anchors = 2; st.level = 'g';
+    st.anchors = 2; st.level = 'g'; st.lockDir = true;
     say('위치와 방향을 맞췄어요. 제자리에 서서 보세요.');
   } else {
     const nC = [C[0] + (c.p[0] - g[0]), C[1] + (c.p[1] - g[1])];
@@ -441,10 +461,10 @@ $('adj').addEventListener('click', e => {
   const fx = -R[0][2], fy = -R[1][2], n = Math.hypot(fx, fy) || 1, ux = fx/n, uy = fy/n;
   const base = st.frozen || C;
   const mv = (dx, dy) => { st.frozen = [base[0] + dx, base[1] + dy]; };
-  if (a === 'yaw-') st.yawOff += 1; else if (a === 'yaw+') st.yawOff -= 1;
+  if (a === 'yaw-') { st.yawOff += 1; st.lockDir = true; } else if (a === 'yaw+') { st.yawOff -= 1; st.lockDir = true; }
   else if (a === 'fwd+') mv(ux*0.5, uy*0.5); else if (a === 'fwd-') mv(-ux*0.5, -uy*0.5);
   else if (a === 'lft') mv(-uy*0.5, ux*0.5); else if (a === 'rgt') mv(uy*0.5, -ux*0.5);
-  else if (a === 'reset') { st.yawOff = 0; st.posOff = [0, 0]; st.frozen = null; st.level = 'r'; st.anchors = 0; st.firstAnchor = null; say('처음 상태(GPS만)로 돌렸어요.'); }
+  else if (a === 'reset') { st.yawOff = 0; st.posOff = [0, 0]; st.frozen = null; st.level = 'r'; st.anchors = 0; st.firstAnchor = null; st.lockDir = false; say('처음 상태(GPS만)로 돌렸어요.'); }
 });
 
 // ---------- PC 시험 ----------
